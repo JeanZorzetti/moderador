@@ -34,13 +34,24 @@ for (const [key, value] of Object.entries(required)) {
 const dbPath = process.env.DB_PATH || path.join(__dirname, 'messages.db')
 const db = new Database(dbPath)
 
-// Criar tabela se nao existir
+// Criar tabelas se nao existir
 db.exec(`
   CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     sender TEXT NOT NULL,
     content TEXT NOT NULL,
     timestamp INTEGER NOT NULL,
+    created_at TEXT DEFAULT (datetime('now'))
+  )
+`)
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS user_first_message (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT NOT NULL UNIQUE,
+    first_message_timestamp INTEGER NOT NULL,
+    had_link BOOLEAN DEFAULT 0,
+    was_banned BOOLEAN DEFAULT 0,
     created_at TEXT DEFAULT (datetime('now'))
   )
 `)
@@ -52,6 +63,14 @@ const insertMessage = db.prepare(
 
 const getRecentMessages = db.prepare(
   'SELECT sender, content, timestamp FROM messages WHERE timestamp > ? ORDER BY timestamp ASC'
+)
+
+const getUserFirstMessage = db.prepare(
+  'SELECT * FROM user_first_message WHERE user_id = ?'
+)
+
+const insertUserFirstMessage = db.prepare(
+  'INSERT INTO user_first_message (user_id, first_message_timestamp, had_link, was_banned) VALUES (?, ?, ?, ?)'
 )
 
 console.log('[DB] SQLite inicializado:', dbPath)
@@ -125,6 +144,54 @@ async function sendGroupMessage(text) {
 }
 
 // ============================================================================
+// ANTI-SPAM - Detecção de Links e Banimento
+// ============================================================================
+
+/**
+ * Detecta se uma mensagem contém links
+ */
+function containsLink(text) {
+  // Regex robusto para detectar URLs, domínios, e encurtadores
+  const linkPatterns = [
+    /https?:\/\//i,                           // http:// ou https://
+    /www\./i,                                 // www.
+    /\b[a-z0-9-]+\.(com|net|org|br|io|co|me|link|xyz|tk|ml|ga|cf|gq|app|dev|tech|site|online|store|shop)\b/i, // domínios comuns
+    /bit\.ly|tinyurl|t\.co|goo\.gl|ow\.ly|is\.gd|buff\.ly|adf\.ly/i, // encurtadores
+  ]
+
+  return linkPatterns.some(pattern => pattern.test(text))
+}
+
+/**
+ * Bane um usuário do grupo via Evolution API
+ */
+async function banUserFromGroup(userId) {
+  const url = `${EVOLUTION_API_URL}/group/updateParticipant/${EVOLUTION_INSTANCE_NAME}`
+
+  try {
+    const response = await axios.post(
+      url,
+      {
+        groupJid: GROUP_JID,
+        action: 'remove',
+        participants: [userId],
+      },
+      {
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: EVOLUTION_API_KEY,
+        },
+      }
+    )
+
+    return response.data
+  } catch (error) {
+    console.error('[BAN] Erro ao banir usuário:', error.message)
+    throw error
+  }
+}
+
+// ============================================================================
 // CRON JOB - Resumo a cada 6 horas
 // ============================================================================
 
@@ -172,7 +239,7 @@ app.use(express.json())
 /**
  * Webhook para receber eventos do Evolution API (messages.upsert)
  */
-app.post('/webhook', (req, res) => {
+app.post('/webhook', async (req, res) => {
   try {
     const body = req.body
 
@@ -207,15 +274,59 @@ app.post('/webhook', (req, res) => {
       return res.sendStatus(200)
     }
 
-    // Extrair nome do remetente
+    // Extrair informações do remetente
     const sender = data.pushName || data.key?.participant || 'Desconhecido'
+    const userId = data.key?.participant || data.key?.remoteJid // ID único do usuário
 
     // Timestamp (Evolution API envia em segundos)
     const timestamp = data.messageTimestamp || Math.floor(Date.now() / 1000)
 
-    // Salvar no banco
-    insertMessage.run(sender, textContent, timestamp)
+    // ========================================================================
+    // ANTI-SPAM: Verificar primeira mensagem com link
+    // ========================================================================
 
+    const userRecord = getUserFirstMessage.get(userId)
+
+    if (!userRecord) {
+      // Primeira mensagem deste usuário no grupo
+      const hasLink = containsLink(textContent)
+
+      if (hasLink) {
+        // LINK DETECTADO NA PRIMEIRA MENSAGEM - BANIR!
+        console.log(`[ANTI-SPAM] 🚨 Link detectado na primeira mensagem de ${sender}!`)
+        console.log(`[ANTI-SPAM] Usuário: ${userId}`)
+        console.log(`[ANTI-SPAM] Mensagem: ${textContent.substring(0, 100)}`)
+
+        try {
+          // Registrar no banco que foi banido
+          insertUserFirstMessage.run(userId, timestamp, 1, 1)
+
+          // Banir o usuário
+          await banUserFromGroup(userId)
+          console.log(`[ANTI-SPAM] ✅ Usuário ${sender} banido com sucesso!`)
+
+          // Notificar o grupo
+          const warningMessage = `⚠️ *Anti-Spam Ativado*\n\n🚫 Usuário *${sender}* foi removido automaticamente.\n\n📋 *Motivo:* Envio de link na primeira mensagem\n\n_Sistema de proteção automático ativo._`
+          await sendGroupMessage(warningMessage)
+
+          return res.sendStatus(200)
+        } catch (error) {
+          console.error('[ANTI-SPAM] Erro ao banir usuário:', error.message)
+          // Mesmo com erro, registra a tentativa
+          insertUserFirstMessage.run(userId, timestamp, 1, 0)
+        }
+      } else {
+        // Primeira mensagem sem link - OK
+        insertUserFirstMessage.run(userId, timestamp, 0, 0)
+        console.log(`[ANTI-SPAM] ✅ Primeira mensagem de ${sender} aprovada (sem links)`)
+      }
+    }
+
+    // ========================================================================
+    // Salvar mensagem normalmente
+    // ========================================================================
+
+    insertMessage.run(sender, textContent, timestamp)
     console.log(`[MSG] ${sender}: ${textContent.substring(0, 80)}${textContent.length > 80 ? '...' : ''}`)
 
     res.sendStatus(200)
